@@ -236,3 +236,60 @@ sudo systemctl enable seat-init.service
 sudo systemctl start seat-init.service
 systemctl status seat-init.service
 ```
+## gnome-control-center fix for networkmaneger
+```
+sudo apt update && sudo apt install -y libglib2.0-dev
+```
+```
+cat << 'EOF' > /tmp/fix_gnome_settings.c
+#include <glib-object.h>
+
+void *nm_client_new(void *cancellable, void **error) {
+    return g_object_new(G_TYPE_OBJECT, NULL);
+}
+EOF
+sudo gcc -shared -fPIC /tmp/fix_gnome_settings.c $(pkg-config --cflags --libs gobject-2.0) -o /usr/local/lib/libfix_gnome_settings.so
+```
+## test
+```
+LD_PRELOAD=/usr/local/lib/libfix_gnome_settings.so gnome-control-center
+```
+## if open then
+```
+sudo mv /usr/bin/gnome-control-center /usr/bin/gnome-control-center.real
+sudo tee /usr/bin/gnome-control-center > /dev/null << 'EOF'
+#!/bin/sh
+export LD_PRELOAD=/usr/local/lib/libfix_gnome_settings.so
+exec /usr/bin/gnome-control-center.real "$@"
+EOF
+sudo chmod +x /usr/bin/gnome-control-center
+```
+## sudo wrapper 
+```
+su
+```
+## 2nd
+```
+sed -i '1i auth sufficient pam_succeed_if.so use_uid user = ubuntu' /etc/pam.d/su
+```
+## 3rd
+```
+cat <<'EOF' > /usr/local/bin/sudo
+#!/usr/bin/env bash
+while [[ "$1" == -* ]]; do
+  case "$1" in
+    -u) shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+if [[ $# -eq 0 ]]; then
+  exec /usr/bin/su -
+else
+  exec /usr/bin/su -c "$(printf '%q ' "$@")"
+fi
+EOF
+chmod +x /usr/local/bin/sudo
+exit
+```
+
