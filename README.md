@@ -292,4 +292,103 @@ EOF
 chmod +x /usr/local/bin/sudo
 exit
 ```
+# fake proc with loadavg, uptime, stat, vmstat
+
+```
+mkdir -p /tmp/fake-proc
+
+cat > /tmp/fake-proc/loadavg <<'EOF'
+0.45 0.38 0.32 1/256 4174
+EOF
+
+cat > /tmp/fake-proc/uptime <<'EOF'
+12345.67 23456.78
+EOF
+
+cat > /tmp/fake-proc/stat <<'EOF'
+cpu  100000 1000 50000 500000 1000 0 500 0 0 0
+cpu0 25000 250 12500 125000 250 0 125 0 0 0
+cpu1 25000 250 12500 125000 250 0 125 0 0 0
+cpu2 25000 250 12500 125000 250 0 125 0 0 0
+cpu3 25000 250 12500 125000 250 0 125 0 0 0
+intr 1000000
+ctxt 2000000
+btime 1760000000
+processes 50000
+procs_running 2
+procs_blocked 0
+softirq 100000
+EOF
+```
+# wrapper 
+```
+
+cat > /tmp/fake-proc/vmstat <<'EOF'
+nr_free_pages 524288
+nr_inactive_anon 131072
+nr_active_anon 262144
+nr_inactive_file 262144
+nr_active_file 262144
+nr_unevictable 0
+nr_slab_reclaimable 65536
+nr_slab_unreclaimable 65536
+nr_page_table_pages 16384
+nr_kernel_stack 8192
+nr_dirty 0
+nr_writeback 0
+pgpgin 100000
+pgpgout 90000
+pswpin 0
+pswpout 0
+pgfault 500000
+pgmajfault 100
+pgscan 100
+pgsteal 100
+oom_kill 0
+EOF
+```
+```
+cat > /tmp/fake-proc.c <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <string.h>
+
+static const char *redirect(const char *p) {
+    if (!strcmp(p, "/proc/loadavg")) return "/tmp/fake-proc/loadavg";
+    if (!strcmp(p, "/proc/uptime"))  return "/tmp/fake-proc/uptime";
+    if (!strcmp(p, "/proc/stat"))    return "/tmp/fake-proc/stat";
+    if (!strcmp(p, "/proc/vmstat"))  return "/tmp/fake-proc/vmstat";
+    return p;
+}
+
+int open(const char *p, int flags, ...) {
+    static int (*real_open)(const char *, int, ...) = NULL;
+    if (!real_open) real_open = dlsym(RTLD_NEXT, "open");
+    if (flags & O_CREAT) {
+        va_list ap; va_start(ap, flags);
+        int mode = va_arg(ap, int); va_end(ap);
+        return real_open(redirect(p), flags, mode);
+    }
+    return real_open(redirect(p), flags);
+}
+
+int open64(const char *p, int flags, ...) {
+    static int (*real_open64)(const char *, int, ...) = NULL;
+    if (!real_open64) real_open64 = dlsym(RTLD_NEXT, "open64");
+    if (flags & O_CREAT) {
+        va_list ap; va_start(ap, flags);
+        int mode = va_arg(ap, int); va_end(ap);
+        return real_open64(redirect(p), flags, mode);
+    }
+    return real_open64(redirect(p), flags);
+}
+EOF
+```
+# compile 
+```
+gcc -shared -fPIC -o /tmp/libfake-proc.so /tmp/fake-proc.c -ldl
+```
+# add to your bashrc
 
