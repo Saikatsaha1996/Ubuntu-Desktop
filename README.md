@@ -491,18 +491,69 @@ int main(void) {
 }
 EOF
 
+write_atomic() {
+    local name="$1"
+    local val="$2"
+    local tmp="$OUT/.${name}.tmp"
+    local dst="$OUT/${name}"
+    printf "%s\n" "$val" > "$tmp"
+    mv "$tmp" "$dst"
+}
+
+update_battery_files() {
+    command -v termux-battery-status >/dev/null 2>&1 || return 0
+    local raw
+    raw="$(termux-battery-status 2>/dev/null)" || return 0
+    [ -n "$raw" ] || return 0
+
+    printf "%s\n" "$raw" > "$OUT/.battery.json.tmp"
+    mv "$OUT/.battery.json.tmp" "$OUT/battery.json"
+
+    python3 - "$raw" "$OUT" <<'PY' 2>/dev/null || true
+import json, os, sys
+
+d = json.loads(sys.argv[1])
+out = sys.argv[2]
+
+def atomic(name, text):
+    tmp = os.path.join(out, f".{name}.tmp")
+    dst = os.path.join(out, name)
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(str(text) + "\n")
+    os.replace(tmp, dst)
+
+pct = int(d.get("percentage", 0))
+st_raw = str(d.get("status", "")).lower()
+if "charg" in st_raw and "dis" not in st_raw:
+    status = "Charging"
+elif "full" in st_raw:
+    status = "Full"
+elif "discharg" in st_raw:
+    status = "Discharging"
+else:
+    status = "Unknown"
+
+temp_decideg = int(round(float(d.get("temperature", 0.0)) * 10))
+health = str(d.get("health", "Good")).capitalize()
+plugged = str(d.get("plugged", "UNPLUGGED")).upper()
+online = "1" if plugged != "UNPLUGGED" else "0"
+
+atomic("bat_capacity", pct)
+atomic("bat_status", status)
+atomic("bat_temp", temp_decideg)
+atomic("bat_health", health)
+atomic("bat_online", online)
+atomic("bat_type", "Battery")
+PY
+}
+
 start_battery_loop() {
-    if ! command -v termux-battery-status >/dev/null 2>&1; then
-        return 0
-    fi
     if [ -f "$BAT_PID" ] && kill -0 "$(cat "$BAT_PID")" 2>/dev/null; then
         return 0
     fi
     (
         while true; do
-            if termux-battery-status > "$OUT/.battery.json.tmp" 2>/dev/null; then
-                mv "$OUT/.battery.json.tmp" "$OUT/battery.json"
-            fi
+            update_battery_files
             sleep 10
         done
     ) >/dev/null 2>&1 </dev/null &
@@ -550,7 +601,7 @@ case "${1:-start}" in
     else
       echo "Bridge Not running"
     fi
-    for f in stat vmstat loadavg uptime cpu_online battery.json; do
+    for f in stat vmstat loadavg uptime cpu_online bat_capacity bat_status bat_temp; do
       echo "===== $f ====="
       cat "$OUT/$f" 2>/dev/null || true
     done
@@ -561,7 +612,6 @@ case "${1:-start}" in
     exit 1
     ;;
 esac
-
 ```
 # compile 
 ```
@@ -573,6 +623,7 @@ chmod +x android-proc-bridge.sh
 ./android-proc-bridge.sh start
 ./android-proc-bridge.sh status
 ./android-proc-bridge.sh stop
+./android-proc-bridge.sh restart
 ```
 # bind to your distro
 ```
@@ -617,6 +668,20 @@ static const char* map_path(const char *path) {
             if (strcmp(p, "/online") == 0) {
                 return "/mnt/android-proc/one";
             }
+        }
+    }
+
+    if (strncmp(path, "/sys/class/power_supply/", 24) == 0) {
+        const char *p = path + 24;
+        const char *slash = strchr(p, '\''/'\'');
+        if (slash) {
+            const char *attr = slash + 1;
+            if (strcmp(attr, "capacity") == 0) return "/mnt/android-proc/bat_capacity";
+            if (strcmp(attr, "status") == 0)   return "/mnt/android-proc/bat_status";
+            if (strcmp(attr, "temp") == 0)     return "/mnt/android-proc/bat_temp";
+            if (strcmp(attr, "health") == 0)   return "/mnt/android-proc/bat_health";
+            if (strcmp(attr, "online") == 0)   return "/mnt/android-proc/bat_online";
+            if (strcmp(attr, "type") == 0)     return "/mnt/android-proc/bat_type";
         }
     }
 
@@ -695,6 +760,7 @@ FILE *fopen64(const char *pathname, const char *mode) {
     return real_fopen64(map_path(pathname), mode);
 }
 EOF
+
 gcc -shared -fPIC /tmp/proc_redirect.c -o /usr/local/lib/libproc_redirect.so -ldl
 chmod 0644 /usr/local/lib/libproc_redirect.so
 echo "/usr/local/lib/libproc_redirect.so" > /etc/ld.so.preload
