@@ -292,103 +292,323 @@ EOF
 chmod +x /usr/local/bin/sudo
 exit
 ```
-# fake proc with loadavg, uptime, stat, vmstat
+# virtual proc with loadavg, uptime, stat, vmstat for Termux wrapper 
 
 ```
-mkdir -p /tmp/fake-proc
-
-cat > /tmp/fake-proc/loadavg <<'EOF'
-0.45 0.38 0.32 1/256 4174
-EOF
-
-cat > /tmp/fake-proc/uptime <<'EOF'
-12345.67 23456.78
-EOF
-
-cat > /tmp/fake-proc/stat <<'EOF'
-cpu  100000 1000 50000 500000 1000 0 500 0 0 0
-cpu0 25000 250 12500 125000 250 0 125 0 0 0
-cpu1 25000 250 12500 125000 250 0 125 0 0 0
-cpu2 25000 250 12500 125000 250 0 125 0 0 0
-cpu3 25000 250 12500 125000 250 0 125 0 0 0
-intr 1000000
-ctxt 2000000
-btime 1760000000
-processes 50000
-procs_running 2
-procs_blocked 0
-softirq 100000
-EOF
+nano android-proc-bridge.sh
 ```
 # wrapper 
 ```
 
-cat > /tmp/fake-proc/vmstat <<'EOF'
-nr_free_pages 524288
-nr_inactive_anon 131072
-nr_active_anon 262144
-nr_inactive_file 262144
-nr_active_file 262144
-nr_unevictable 0
-nr_slab_reclaimable 65536
-nr_slab_unreclaimable 65536
-nr_page_table_pages 16384
-nr_kernel_stack 8192
-nr_dirty 0
-nr_writeback 0
-pgpgin 100000
-pgpgout 90000
-pswpin 0
-pswpout 0
-pgfault 500000
-pgmajfault 100
-pgscan 100
-pgsteal 100
-oom_kill 0
-EOF
-```
-```
-cat > /tmp/fake-proc.c <<'EOF'
+#!/data/data/com.termux/files/usr/bin/bash
+set -eu
+
+OUT="$PREFIX/tmp/android-proc"
+SRC="$OUT/bridge.c"
+BIN="$OUT/bridge"
+PID="$OUT/bridge.pid"
+
+mkdir -p "$OUT"
+
+cat > "$SRC" <<'EOF'
 #define _GNU_SOURCE
-#include <dlfcn.h>
-#include <fcntl.h>
-#include <stdarg.h>
+#include <sys/sysinfo.h>
+#include <time.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <glob.h>
+#include <limits.h>
 
-static const char *redirect(const char *p) {
-    if (!strcmp(p, "/proc/loadavg")) return "/tmp/fake-proc/loadavg";
-    if (!strcmp(p, "/proc/uptime"))  return "/tmp/fake-proc/uptime";
-    if (!strcmp(p, "/proc/stat"))    return "/tmp/fake-proc/stat";
-    if (!strcmp(p, "/proc/vmstat"))  return "/tmp/fake-proc/vmstat";
-    return p;
+#define MAXCPU 256
+#define DIR "/data/data/com.termux/files/usr/tmp/android-proc"
+
+struct C {
+    unsigned long long prev, busy, idle;
+    int init;
+} c[MAXCPU];
+
+int ncpu;
+long hz, pagesize;
+
+unsigned long long mono(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (unsigned long long)t.tv_sec * 1000000ULL +
+           t.tv_nsec / 1000ULL;
 }
 
-int open(const char *p, int flags, ...) {
-    static int (*real_open)(const char *, int, ...) = NULL;
-    if (!real_open) real_open = dlsym(RTLD_NEXT, "open");
-    if (flags & O_CREAT) {
-        va_list ap; va_start(ap, flags);
-        int mode = va_arg(ap, int); va_end(ap);
-        return real_open(redirect(p), flags, mode);
-    }
-    return real_open(redirect(p), flags);
+unsigned long long readnum(const char *p) {
+    FILE *f = fopen(p, "r");
+    unsigned long long v = 0;
+    if (f) { fscanf(f, "%llu", &v); fclose(f); }
+    return v;
 }
 
-int open64(const char *p, int flags, ...) {
-    static int (*real_open64)(const char *, int, ...) = NULL;
-    if (!real_open64) real_open64 = dlsym(RTLD_NEXT, "open64");
-    if (flags & O_CREAT) {
-        va_list ap; va_start(ap, flags);
-        int mode = va_arg(ap, int); va_end(ap);
-        return real_open64(redirect(p), flags, mode);
+unsigned long long idle_now(int cpu) {
+    char pattern[PATH_MAX];
+    glob_t g = {0};
+    unsigned long long sum = 0;
+
+    snprintf(pattern, sizeof(pattern),
+      "/sys/devices/system/cpu/cpu%d/cpuidle/state*/time", cpu);
+
+    if (!glob(pattern, 0, NULL, &g)) {
+        for (size_t i = 0; i < g.gl_pathc; i++)
+            sum += readnum(g.gl_pathv[i]);
     }
-    return real_open64(redirect(p), flags);
+    globfree(&g);
+    return sum;
+}
+
+void output(const char *name, const char *data) {
+    char p[PATH_MAX], t[PATH_MAX];
+    snprintf(p, sizeof(p), DIR "/%s", name);
+    snprintf(t, sizeof(t), DIR "/.%s.tmp", name);
+
+    FILE *f = fopen(t, "w");
+    if (!f) return;
+    fputs(data, f);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    rename(t, p);
+}
+
+void update(void) {
+    struct sysinfo s;
+    if (sysinfo(&s)) return;
+
+    char stat[32768];
+    size_t pos = 0;
+    unsigned long long total_busy = 0, total_idle = 0;
+
+    for (int i = 0; i < ncpu; i++) {
+        total_busy += c[i].busy * hz / 1000000ULL;
+        total_idle += c[i].idle * hz / 1000000ULL;
+    }
+
+    pos += snprintf(stat + pos, sizeof(stat) - pos,
+        "cpu %llu 0 0 %llu 0 0 0 0 0 0\n",
+        total_busy, total_idle);
+
+    for (int i = 0; i < ncpu && pos < sizeof(stat)-256; i++) {
+        pos += snprintf(stat + pos, sizeof(stat)-pos,
+            "cpu%d %llu 0 0 %llu 0 0 0 0 0 0\n",
+            i, c[i].busy * hz / 1000000ULL,
+            c[i].idle * hz / 1000000ULL);
+    }
+
+    snprintf(stat + pos, sizeof(stat)-pos,
+        "btime %lld\n", (long long)time(NULL) - s.uptime);
+    output("stat", stat);
+
+    char uptime[128];
+    snprintf(uptime, sizeof(uptime), "%llu.00 %.2f\n",
+        (unsigned long long)s.uptime,
+        (double)total_idle / hz);
+    output("uptime", uptime);
+
+    char load[128];
+    snprintf(load, sizeof(load), "%.2f %.2f %.2f\n",
+        s.loads[0] / 65536.0,
+        s.loads[1] / 65536.0,
+        s.loads[2] / 65536.0);
+    output("loadavg", load);
+
+    unsigned long long freeb =
+        (unsigned long long)s.freeram * s.mem_unit;
+    unsigned long long swapb =
+        (unsigned long long)s.freeswap * s.mem_unit;
+    unsigned long long totalb =
+        (unsigned long long)s.totalram * s.mem_unit;
+
+    char vm[512];
+    snprintf(vm, sizeof(vm),
+        "nr_free_pages %llu\n"
+        "nr_swap_pages %llu\n"
+        "nr_android_total_pages %llu\n"
+        "nr_android_free_bytes %llu\n"
+        "nr_android_total_bytes %llu\n"
+        "nr_android_swap_free_bytes %llu\n",
+        freeb / pagesize, swapb / pagesize, totalb / pagesize,
+        freeb, totalb, swapb);
+    output("vmstat", vm);
+}
+
+int main(void) {
+    hz = sysconf(_SC_CLK_TCK);
+    pagesize = sysconf(_SC_PAGESIZE);
+    if (hz <= 0) hz = 100;
+    if (pagesize <= 0) pagesize = 4096;
+
+    ncpu = (int)sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > MAXCPU) ncpu = MAXCPU;
+
+    unsigned long long last = mono();
+
+    for (;;) {
+        unsigned long long now = mono();
+        unsigned long long elapsed = now - last;
+        last = now;
+
+        for (int i = 0; i < ncpu; i++) {
+            unsigned long long v = idle_now(i);
+
+            if (!c[i].init) {
+                c[i].prev = v;
+                c[i].init = 1;
+                continue;
+            }
+
+            unsigned long long d =
+                v >= c[i].prev ? v - c[i].prev : 0;
+            c[i].prev = v;
+
+            if (d > elapsed) d = elapsed;
+            c[i].idle += d;
+            c[i].busy += elapsed - d;
+        }
+
+        update();
+        usleep(1000000);
+    }
 }
 EOF
+
+case "${1:-start}" in
+  start)
+    if [ ! -x "$BIN" ] || [ "$SRC" -nt "$BIN" ]; then
+      command -v clang >/dev/null || {
+        echo "Run: pkg install clang"
+        exit 1
+      }
+      clang -O2 -Wall "$SRC" -o "$BIN"
+    fi
+
+    if [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; then
+      echo "Already running: PID $(cat "$PID")"
+      exit 0
+    fi
+
+    nohup "$BIN" >/dev/null 2>&1 </dev/null &
+    echo $! > "$PID"
+    sleep 2
+    echo "Bridge started: $OUT"
+    ls -l "$OUT"/{stat,vmstat,loadavg,uptime}
+    ;;
+
+  stop)
+    [ ! -f "$PID" ] || kill "$(cat "$PID")" 2>/dev/null || true
+    rm -f "$PID"
+    echo "Stopped"
+    ;;
+
+  status)
+    if [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; then
+      echo "Running: $(cat "$PID")"
+    else
+      echo "Not running"
+    fi
+    for f in stat vmstat loadavg uptime; do
+      echo "===== $f ====="
+      cat "$OUT/$f" 2>/dev/null || true
+    done
+    ;;
+
+  *)
+    echo "Usage: $0 {start|stop|status}"
+    exit 1
+    ;;
+esac
+
 ```
 # compile 
 ```
-gcc -shared -fPIC -o /tmp/libfake-proc.so /tmp/fake-proc.c -ldl
+pkg install clang
+chmod +x android-proc-bridge.sh
 ```
-# add to your bashrc
+# run & check status
+```
+./android-proc-bridge.sh start
+./android-proc-bridge.sh status
+./android-proc-bridge.sh stop
+```
+# bind to your distro
+```
+$PREFIX/tmp/android-proc/stat
+$PREFIX/tmp/android-proc/vmstat
+$PREFIX/tmp/android-proc/loadavg
+$PREFIX/tmp/android-proc/uptime
+```
+# for shroot
+```
+socket="$PREFIX/tmp/.X11-unix/X1" shroot login debian --user 1000:1000 --env DISPLAY=:1 --socket-path /tmp/.X11-unix/X1 "$socket" --socket-abstract /tmp/.X11-unix/X1 "$socket" --bind /storage/emulated/0 /sdcard --env LD_PRELOAD=/usr/local/lib/libproc_redirect.so --bind "$PREFIX/tmp/android-proc" /mnt/android-proc
+```
+# create wrapper inside shroot
+```
+cat << 'EOF' > /tmp/proc_redirect.c
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <string.h>
+#include <stdarg.h>
+#include <fcntl.h>
+
+static const char* map_path(const char *path) {
+    if (!path) return path;
+    if (strcmp(path, "/proc/stat") == 0)    return "/mnt/android-proc/stat";
+    if (strcmp(path, "/proc/loadavg") == 0) return "/mnt/android-proc/loadavg";
+    if (strcmp(path, "/proc/uptime") == 0)  return "/mnt/android-proc/uptime";
+    if (strcmp(path, "/proc/vmstat") == 0)  return "/mnt/android-proc/vmstat";
+    return path;
+}
+
+int open(const char *pathname, int flags, ...) {
+    static int (*real_open)(const char *, int, ...) = NULL;
+    if (!real_open) real_open = dlsym(RTLD_NEXT, "open");
+    pathname = map_path(pathname);
+    if (flags & O_CREAT) {
+        va_list args;
+        va_start(args, flags);
+        mode_t mode = va_arg(args, mode_t);
+        va_end(args);
+        return real_open(pathname, flags, mode);
+    }
+    return real_open(pathname, flags);
+}
+
+int openat(int dirfd, const char *pathname, int flags, ...) {
+    static int (*real_openat)(int, const char *, int, ...) = NULL;
+    if (!real_openat) real_openat = dlsym(RTLD_NEXT, "openat");
+    if (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) {
+        pathname = map_path(pathname);
+    }
+    if (flags & O_CREAT) {
+        va_list args;
+        va_start(args, flags);
+        mode_t mode = va_arg(args, mode_t);
+        va_end(args);
+        return real_openat(dirfd, pathname, flags, mode);
+    }
+    return real_openat(dirfd, pathname, flags);
+}
+EOF
+
+gcc -shared -fPIC /tmp/proc_redirect.c -o /usr/local/lib/libproc_redirect.so -ldl
+```
+# exit from shroot & relogin
+```
+socket="$PREFIX/tmp/.X11-unix/X1"
+shroot login debian \
+  --user 1000:1000 \
+  --env DISPLAY=:1 \
+  --env LD_PRELOAD=/usr/local/lib/libproc_redirect.so \
+  --socket-resource-path /tmp/.X11-unix/X1 "$socket" \
+  --socket-abstract /tmp/.X11-unix/X1 "$socket" \
+  --bind "$PREFIX/tmp/android-proc" /mnt/android-proc
+```
+
+
 
