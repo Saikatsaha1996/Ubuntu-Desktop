@@ -299,7 +299,6 @@ nano android-proc-bridge.sh
 ```
 # wrapper 
 ```
-
 #!/data/data/com.termux/files/usr/bin/bash
 set -eu
 
@@ -307,6 +306,7 @@ OUT="$PREFIX/tmp/android-proc"
 SRC="$OUT/bridge.c"
 BIN="$OUT/bridge"
 PID="$OUT/bridge.pid"
+BAT_PID="$OUT/battery.pid"
 
 mkdir -p "$OUT"
 
@@ -342,7 +342,10 @@ unsigned long long mono(void) {
 unsigned long long readnum(const char *p) {
     FILE *f = fopen(p, "r");
     unsigned long long v = 0;
-    if (f) { fscanf(f, "%llu", &v); fclose(f); }
+    if (f) {
+        if (fscanf(f, "%llu", &v) != 1) v = 0;
+        fclose(f);
+    }
     return v;
 }
 
@@ -393,14 +396,14 @@ void update(void) {
         "cpu %llu 0 0 %llu 0 0 0 0 0 0\n",
         total_busy, total_idle);
 
-    for (int i = 0; i < ncpu && pos < sizeof(stat)-256; i++) {
-        pos += snprintf(stat + pos, sizeof(stat)-pos,
+    for (int i = 0; i < ncpu && pos < sizeof(stat) - 256; i++) {
+        pos += snprintf(stat + pos, sizeof(stat) - pos,
             "cpu%d %llu 0 0 %llu 0 0 0 0 0 0\n",
             i, c[i].busy * hz / 1000000ULL,
             c[i].idle * hz / 1000000ULL);
     }
 
-    snprintf(stat + pos, sizeof(stat)-pos,
+    snprintf(stat + pos, sizeof(stat) - pos,
         "btime %lld\n", (long long)time(NULL) - s.uptime);
     output("stat", stat);
 
@@ -411,10 +414,12 @@ void update(void) {
     output("uptime", uptime);
 
     char load[128];
-    snprintf(load, sizeof(load), "%.2f %.2f %.2f\n",
+    snprintf(load, sizeof(load), "%.2f %.2f %.2f 1/%hu %d\n",
         s.loads[0] / 65536.0,
         s.loads[1] / 65536.0,
-        s.loads[2] / 65536.0);
+        s.loads[2] / 65536.0,
+        s.procs,
+        (int)getpid());
     output("loadavg", load);
 
     unsigned long long freeb =
@@ -447,6 +452,14 @@ int main(void) {
     if (ncpu < 1) ncpu = 1;
     if (ncpu > MAXCPU) ncpu = MAXCPU;
 
+    char online_buf[32];
+    if (ncpu > 1)
+        snprintf(online_buf, sizeof(online_buf), "0-%d\n", ncpu - 1);
+    else
+        snprintf(online_buf, sizeof(online_buf), "0\n");
+    output("cpu_online", online_buf);
+    output("one", "1\n");
+
     unsigned long long last = mono();
 
     for (;;) {
@@ -478,6 +491,24 @@ int main(void) {
 }
 EOF
 
+start_battery_loop() {
+    if ! command -v termux-battery-status >/dev/null 2>&1; then
+        return 0
+    fi
+    if [ -f "$BAT_PID" ] && kill -0 "$(cat "$BAT_PID")" 2>/dev/null; then
+        return 0
+    fi
+    (
+        while true; do
+            if termux-battery-status > "$OUT/.battery.json.tmp" 2>/dev/null; then
+                mv "$OUT/.battery.json.tmp" "$OUT/battery.json"
+            fi
+            sleep 10
+        done
+    ) >/dev/null 2>&1 </dev/null &
+    echo $! > "$BAT_PID"
+}
+
 case "${1:-start}" in
   start)
     if [ ! -x "$BIN" ] || [ "$SRC" -nt "$BIN" ]; then
@@ -490,36 +521,43 @@ case "${1:-start}" in
 
     if [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; then
       echo "Already running: PID $(cat "$PID")"
-      exit 0
+    else
+      nohup "$BIN" >/dev/null 2>&1 </dev/null &
+      echo $! > "$PID"
     fi
 
-    nohup "$BIN" >/dev/null 2>&1 </dev/null &
-    echo $! > "$PID"
+    start_battery_loop
     sleep 2
     echo "Bridge started: $OUT"
-    ls -l "$OUT"/{stat,vmstat,loadavg,uptime}
+    ls -l "$OUT"
     ;;
 
   stop)
     [ ! -f "$PID" ] || kill "$(cat "$PID")" 2>/dev/null || true
-    rm -f "$PID"
+    [ ! -f "$BAT_PID" ] || kill "$(cat "$BAT_PID")" 2>/dev/null || true
+    rm -f "$PID" "$BAT_PID"
     echo "Stopped"
+    ;;
+
+  restart)
+    "$0" stop
+    "$0" start
     ;;
 
   status)
     if [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; then
-      echo "Running: $(cat "$PID")"
+      echo "Bridge Running: $(cat "$PID")"
     else
-      echo "Not running"
+      echo "Bridge Not running"
     fi
-    for f in stat vmstat loadavg uptime; do
+    for f in stat vmstat loadavg uptime cpu_online battery.json; do
       echo "===== $f ====="
       cat "$OUT/$f" 2>/dev/null || true
     done
     ;;
 
   *)
-    echo "Usage: $0 {start|stop|status}"
+    echo "Usage: $0 {start|stop|restart|status}"
     exit 1
     ;;
 esac
@@ -549,19 +587,39 @@ socket="$PREFIX/tmp/.X11-unix/X1" shroot login debian --user 1000:1000 --env DIS
 ```
 # create wrapper inside shroot
 ```
-cat << 'EOF' > /tmp/proc_redirect.c
+sudo bash -c '
+cat << "EOF" > /tmp/proc_redirect.c
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
 #include <fcntl.h>
 
 static const char* map_path(const char *path) {
     if (!path) return path;
+
     if (strcmp(path, "/proc/stat") == 0)    return "/mnt/android-proc/stat";
     if (strcmp(path, "/proc/loadavg") == 0) return "/mnt/android-proc/loadavg";
     if (strcmp(path, "/proc/uptime") == 0)  return "/mnt/android-proc/uptime";
     if (strcmp(path, "/proc/vmstat") == 0)  return "/mnt/android-proc/vmstat";
+
+    if (strcmp(path, "/sys/devices/system/cpu/online") == 0 ||
+        strcmp(path, "/sys/devices/system/cpu/present") == 0 ||
+        strcmp(path, "/sys/devices/system/cpu/possible") == 0) {
+        return "/mnt/android-proc/cpu_online";
+    }
+
+    if (strncmp(path, "/sys/devices/system/cpu/cpu", 27) == 0) {
+        const char *p = path + 27;
+        if (*p >= '\''0'\'' && *p <= '\''9'\'') {
+            while (*p >= '\''0'\'' && *p <= '\''9'\'') p++;
+            if (strcmp(p, "/online") == 0) {
+                return "/mnt/android-proc/one";
+            }
+        }
+    }
+
     return path;
 }
 
@@ -579,10 +637,24 @@ int open(const char *pathname, int flags, ...) {
     return real_open(pathname, flags);
 }
 
+int open64(const char *pathname, int flags, ...) {
+    static int (*real_open64)(const char *, int, ...) = NULL;
+    if (!real_open64) real_open64 = dlsym(RTLD_NEXT, "open64");
+    pathname = map_path(pathname);
+    if (flags & O_CREAT) {
+        va_list args;
+        va_start(args, flags);
+        mode_t mode = va_arg(args, mode_t);
+        va_end(args);
+        return real_open64(pathname, flags, mode);
+    }
+    return real_open64(pathname, flags);
+}
+
 int openat(int dirfd, const char *pathname, int flags, ...) {
     static int (*real_openat)(int, const char *, int, ...) = NULL;
     if (!real_openat) real_openat = dlsym(RTLD_NEXT, "openat");
-    if (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) {
+    if (dirfd == AT_FDCWD || (pathname && pathname[0] == '\''/'\'')) {
         pathname = map_path(pathname);
     }
     if (flags & O_CREAT) {
@@ -594,9 +666,40 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
     }
     return real_openat(dirfd, pathname, flags);
 }
-EOF
 
+int openat64(int dirfd, const char *pathname, int flags, ...) {
+    static int (*real_openat64)(int, const char *, int, ...) = NULL;
+    if (!real_openat64) real_openat64 = dlsym(RTLD_NEXT, "openat64");
+    if (dirfd == AT_FDCWD || (pathname && pathname[0] == '\''/'\'')) {
+        pathname = map_path(pathname);
+    }
+    if (flags & O_CREAT) {
+        va_list args;
+        va_start(args, flags);
+        mode_t mode = va_arg(args, mode_t);
+        va_end(args);
+        return real_openat64(dirfd, pathname, flags, mode);
+    }
+    return real_openat64(dirfd, pathname, flags);
+}
+
+FILE *fopen(const char *pathname, const char *mode) {
+    static FILE *(*real_fopen)(const char *, const char *) = NULL;
+    if (!real_fopen) real_fopen = dlsym(RTLD_NEXT, "fopen");
+    return real_fopen(map_path(pathname), mode);
+}
+
+FILE *fopen64(const char *pathname, const char *mode) {
+    static FILE *(*real_fopen64)(const char *, const char *) = NULL;
+    if (!real_fopen64) real_fopen64 = dlsym(RTLD_NEXT, "fopen64");
+    return real_fopen64(map_path(pathname), mode);
+}
+EOF
 gcc -shared -fPIC /tmp/proc_redirect.c -o /usr/local/lib/libproc_redirect.so -ldl
+chmod 0644 /usr/local/lib/libproc_redirect.so
+echo "/usr/local/lib/libproc_redirect.so" > /etc/ld.so.preload
+rm -f /tmp/proc_redirect.c
+'
 ```
 # exit from shroot & relogin
 ```
